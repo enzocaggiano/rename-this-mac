@@ -31,6 +31,7 @@ It comes as one zsh file with a Terminal command and a native macOS window.
     - Then open System Settings → **Privacy & Security**, scroll to **Security**, and click **Open Anyway**.
     - Enter your Mac password, then click **Open Anyway** again.
 7. On first launch, choose **Add command** if you also want the `rename-mac` Terminal command, or **Not now** to skip it.
+   The preview shows the installation result.
 
 <img src="dmg-window.jpg" alt="The installer window: the Rename this Mac app, an arrow, and the Applications folder" width="480">
 
@@ -106,6 +107,7 @@ macOS keeps four separate names, and System Settings only updates two of them.
 ## The window
 
 - **Live preview:** each row shows the current name on the left and an arrow pointing to the new name. The new names update as you type.
+- The window stays open during authorization and verification. Once the operation finishes, the current names refresh and the result appears below the preview.
 - **Warnings:** a name over 15 characters turns the Windows row orange and disables **Rename**.
 - **Presets:** the dropdown fills in a name from a preset or template.
 - **Dry run:** the checkbox turns **Rename** into **Preview**, so nothing changes.

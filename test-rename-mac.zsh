@@ -84,6 +84,27 @@ check "window shows each current name in row order" 'Lab "Mac"|Lab-Bonjour.local
   "$(osascript -l JavaScript -e 'function run(argv) { return JSON.parse(argv[0]).currentNames.join("|"); }' -- "$preview_context")"
 check "unset Bonjour name has no suffix" "(not set)" "$(rm_display_name 2 "$RM_UNSET")"
 
+print "Window actions"
+window_result() (
+  local auth=$1
+  shift
+  rm_read_current() { RM_CUR=("Old Mac" Old-Mac Old-Mac Old-Mac) }
+  rm_apply_root() { return "$auth" }
+  rm_main --window-action rename rename --no-clash-check --quiet "$@" -- "New Mac"
+)
+window_message() {
+  osascript -l JavaScript -e 'function run(argv) { return JSON.parse(argv[0]).message; }' -- "$1"
+}
+out=$(window_result 130)
+check "cancelled authorization returns a result to the window" 130 "$?"
+check "cancellation is displayed" "Cancelled." "$(window_message "$out")"
+out=$(window_result 12)
+check "failed authorization returns an error to the window" 12 "$?"
+check "window shows the helper error" 'The rename stopped with error 12 before finishing. Run rename-mac --show to see which names changed.' "$(window_message "$out")"
+out=$(window_result 12 --dry-run)
+check "the dry run returns to the window" 0 "$?"
+check "window displays the dry-run result" "Dry run: nothing changed." "$(window_message "$out")"
+
 print "Windows sharing name verification"
 check_propagation() {
   local label=$1 write_status=$2 update_after=$3 expected_exit=$4 expected_wait=$5
