@@ -11,7 +11,7 @@
 emulate zsh
 setopt no_monitor no_nomatch
 
-RM_VERSION="1.0.1"
+RM_VERSION="1.0.2"
 RM_SELF=${0:A}
 RM_HOME=${RENAME_MAC_HOME:-$HOME/.rename-mac}
 RM_CONFIG=$RM_HOME/config
@@ -296,6 +296,7 @@ rm_notify() {
 }
 
 rm_gui_alert() {
+  [[ ${RM_WINDOW_ACTION:-0} == 1 ]] && return 0  # The open preview displays the worker's result.
   osascript -e 'on run argv' -e 'display alert (item 1 of argv) message (item 2 of argv) as critical' -e 'end run' -- "$1" "$2" >/dev/null 2>&1
 }
 
@@ -495,6 +496,7 @@ read -r -d '' RM_JXA_PANEL <<'JS'
 ObjC.import('Cocoa');
 function run(argv) {
   var ctx = JSON.parse(argv[0]);
+  var worker = null, timer = null;
   var app = $.NSApplication.sharedApplication;
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
 
@@ -505,7 +507,7 @@ function run(argv) {
   item.setSubmenu(edit);
   app.setMainMenu(menu);
 
-  var W = 572, H = ctx.error ? 338 : 296, ui = {};
+  var W = 572, H = 338, ui = {};
   var view = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, W, H));
   function top(y, h) { return H - y - h; }
   function label(text, x, y, w, h, opts) {
@@ -527,7 +529,10 @@ function run(argv) {
       'controlTextDidChange:': { types: ['void', ['id']], implementation: function () { refresh(); } },
       'presetChanged:': { types: ['void', ['id']], implementation: function () { applyPreset(); } },
       'randomName:': { types: ['void', ['id']], implementation: function () { ui.name.setStringValue(rmRandom()); refresh(); } },
-      'dryChanged:': { types: ['void', ['id']], implementation: function () { refresh(); } }
+      'dryChanged:': { types: ['void', ['id']], implementation: function () { refresh(); } },
+      'rename:': { types: ['void', ['id']], implementation: function () { startAction('rename'); } },
+      'undoRename:': { types: ['void', ['id']], implementation: function () { startAction('undo'); } },
+      'checkWorker:': { types: ['void', ['id']], implementation: function () { checkWorker(); } }
     }
   });
   var ctl = $.RMController.alloc.init;
@@ -556,9 +561,10 @@ function run(argv) {
     var y = 96 + i * 24;
     label(r[0], 0, y, 120, 18, { muted: true });
     var current = ctx.currentNames[i];
-    label(current, currentX, y, valueWidth, 18, { mono: true }).setToolTip(current);
+    var before = label(current, currentX, y, valueWidth, 18, { mono: true });
+    before.setToolTip(current);
     label('→', arrowX, y, 20, 18, { muted: true });
-    return { key: r[1], val: label('', newX, y, valueWidth, 18, { mono: true }), st: label('', W - 20, y, 20, 18) };
+    return { key: r[1], before: before, val: label('', newX, y, valueWidth, 18, { mono: true }), st: label('', W - 20, y, 20, 18) };
   });
 
   ui.msg = label('', 0, 194, W, 44, { wrap: true, small: true });
@@ -575,19 +581,87 @@ function run(argv) {
   ui.log = check('Add to inventory log', 288, 244, 152, ctx.log, null);
 
   label(ctx.model + (ctx.serial4 ? ', serial ending ' + ctx.serial4 : ''), 0, 276, W, 16, { small: true, muted: true });
-  ui.err = label(ctx.error || '', 0, 298, W, 34, { wrap: true, small: true });
-  ui.err.setTextColor($.NSColor.systemRedColor);
+  ui.status = label(ctx.statusMessage || '', 0, 298, W, 34, { wrap: true, small: true });
 
   var alert = $.NSAlert.alloc.init;
   alert.setMessageText('Rename this Mac');
   alert.setInformativeText('All four names update together. Spaces are fine in the Finder name.');
   alert.addButtonWithTitle('Rename');
-  alert.addButtonWithTitle('Cancel');
+  alert.addButtonWithTitle('Close');
   alert.addButtonWithTitle('Undo last rename');
   alert.setAccessoryView(view);
   var icon = $.NSImage.imageNamed('NSComputer');
   if (!icon.isNil()) alert.setIcon(icon);
   ui.go = alert.buttons.objectAtIndex(0);
+  ui.close = alert.buttons.objectAtIndex(1);
+  ui.undo = alert.buttons.objectAtIndex(2);
+  ui.go.setTarget(ctl); ui.go.setAction('rename:');
+  ui.undo.setTarget(ctl); ui.undo.setAction('undoRename:');
+
+  function setBusy(busy) {
+    [ui.name, ui.preset, rnd, ui.clash, ui.dry, ui.log, ui.go, ui.close, ui.undo].forEach(function (control) {
+      control.setEnabled(!busy);
+    });
+    if (!busy) refresh();
+  }
+
+  function setStatus(message, failed) {
+    ui.status.setStringValue(message);
+    ui.status.setToolTip(message);
+    ui.status.setTextColor(failed ? $.NSColor.systemRedColor : $.NSColor.labelColor);
+  }
+
+  function startAction(action) {
+    if (worker) return;
+    var args = [argv[1], '--window-action', action, argv[4] || 'rename'];
+    if (ui.dry.state == 1) args.push('--dry-run');
+    if (ui.clash.state != 1) args.push('--no-clash-check');
+    if (ui.log.state == 1) {
+      args.push('--log');
+      if (argv[3]) args.push(argv[3]);
+    }
+    if (argv[5] == '1') args.push('--quiet');
+    args.push('--', ObjC.unwrap(ui.name.stringValue));
+    setBusy(true);
+    setStatus(ui.dry.state == 1 ? 'Checking the preview…' : (action == 'undo' ? 'Restoring the previous names…' : 'Applying the new names…'), false);
+    var output = $.NSFileHandle.fileHandleForWritingAtPath(argv[2]);
+    try {
+      output.truncateFileAtOffset(0);
+      worker = $.NSTask.alloc.init;
+      worker.setLaunchPath('/bin/zsh');
+      worker.setArguments(args);
+      worker.setStandardOutput(output);
+      worker.launch;
+      timer = $.NSTimer.timerWithTimeIntervalTargetSelectorUserInfoRepeats(0.15, ctl, 'checkWorker:', null, true);
+      $.NSRunLoop.mainRunLoop.addTimerForMode(timer, $.NSModalPanelRunLoopMode);
+    } catch (e) {
+      worker = null;
+      setBusy(false);
+      setStatus('Could not start the operation. ' + e.message, true);
+    } finally {
+      output.closeFile;
+    }
+  }
+
+  function checkWorker() {
+    if (!worker || worker.isRunning) return;
+    timer.invalidate;
+    var code = worker.terminationStatus;
+    worker = null;
+    setBusy(false);
+    try {
+      var data = $.NSData.dataWithContentsOfFile(argv[2]);
+      var result = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
+      ui.rows.forEach(function (row, i) {
+        row.before.setStringValue(result.currentNames[i]);
+        row.before.setToolTip(result.currentNames[i]);
+      });
+      ctx.currentNet = result.currentNet;
+      setStatus(result.message, code != 0 && code != 130);
+    } catch (e) {
+      setStatus('The operation ended without a result (exit ' + code + '). Check the current names with rename-mac --show.', true);
+    }
+  }
 
   function applyPreset() {
     var p = ctx.presets[ui.preset.indexOfSelectedItem];
@@ -632,21 +706,23 @@ function run(argv) {
   }
 
   app.activateIgnoringOtherApps(true);
-  var r = alert.runModal;
-  var action = r == 1000 ? 'rename' : (r == 1002 ? 'undo' : 'cancel');
-  return [action, ObjC.unwrap(ui.name.stringValue).replace(/[\t\n]/g, ' '),
-          ui.dry.state == 1 ? 1 : 0, ui.clash.state == 1 ? 1 : 0, ui.log.state == 1 ? 1 : 0].join('\t');
+  alert.runModal;
+  return 'closed';
 }
 JS
 
-rm_gui_context() {
-  local name=$1 error=$2 snapshot=$3
-  rm_load_facts; rm_read_current
+rm_current_names_json() {
   local -a current_names=()
   local i
   for i in 1 2 3 4; do
     current_names+=("$(rm_json_str "$(rm_display_name "$i" "${RM_CUR[i]}")")")
   done
+  print -rn -- "[${(j:,:)current_names}]"
+}
+
+rm_gui_context() {
+  local name=$1 status_message=$2 snapshot=$3
+  rm_load_facts; rm_read_current
   local presets="[{\"id\":\"\",\"label\":\"Custom\",\"template\":\"\"}" p tpl lbl
   for p in ${(f)"$(rm_preset_names)"}; do
     tpl=$(rm_preset_template "$p")
@@ -658,7 +734,7 @@ rm_gui_context() {
     presets+=",{\"id\":$(rm_json_str "$p"),\"label\":$(rm_json_str "$lbl"),\"template\":$(rm_json_str "$tpl")}"
   done
   presets+="]"
-  print -rn -- "{\"name\":$(rm_json_str "$name"),\"currentNames\":[${(j:,:)current_names}],\"currentNet\":$(rm_json_str "$RM_CUR[2]"),\"model\":$(rm_json_str "$RM_F_MODEL"),\"serial4\":$(rm_json_str "${RM_F_SERIAL[-4,-1]}"),\"facts\":$(rm_facts_json),\"presets\":$presets,\"preset\":$(rm_json_str "$RM_PRESET"),\"dry\":$RM_DRY,\"clash\":$RM_CLASH,\"log\":$(( RM_LOG || 1 )),\"error\":$(rm_json_str "$error"),\"snapshot\":$(rm_json_str "$snapshot")}"
+  print -rn -- "{\"name\":$(rm_json_str "$name"),\"currentNames\":$(rm_current_names_json),\"currentNet\":$(rm_json_str "$RM_CUR[2]"),\"model\":$(rm_json_str "$RM_F_MODEL"),\"serial4\":$(rm_json_str "${RM_F_SERIAL[-4,-1]}"),\"facts\":$(rm_facts_json),\"presets\":$presets,\"preset\":$(rm_json_str "$RM_PRESET"),\"dry\":$RM_DRY,\"clash\":$RM_CLASH,\"log\":$(( RM_LOG || 1 )),\"statusMessage\":$(rm_json_str "$status_message"),\"snapshot\":$(rm_json_str "$snapshot")}"
 }
 
 # Option A fallback: plain dialogs, used only if the panel can't open.
@@ -675,30 +751,49 @@ rm_gui_dialogs() {
   RM_NAME=$name
 }
 
+# Run changes outside the modal event loop. Always return the current names, even
+# when a helper exits on cancellation, partial success, or verification failure.
+rm_window_action() {
+  local action=$1 label=$2
+  shift 2
+  rm_parse_args "$@"
+  local RM_GUI=1 RM_WINDOW_ACTION=1
+  local output rc message line
+  case $action in
+    rename) output=$(rm_rename_to "$RM_NAME" "$label" 2>&1); rc=$? ;;
+    undo)   output=$(rm_undo 2>&1); rc=$? ;;
+    *)      return 2 ;;
+  esac
+  if (( rc == 130 )); then
+    message="Cancelled."
+  else
+    for line in "${(@f)output}"; do
+      if (( rc == 0 )) && [[ $line == '✓ '* ]]; then message=${line#* }; break; fi
+      if (( rc != 0 )) && [[ $line == '✕ '* || $line == '! '* ]]; then message=${line#* }; fi
+    done
+  fi
+  rm_read_current
+  print -r -- "{\"message\":$(rm_json_str "${message:-${output:-Operation ended with status $rc.}}"),\"currentNames\":$(rm_current_names_json),\"currentNet\":$(rm_json_str "$RM_CUR[2]")}"
+  return $rc
+}
+
 rm_gui() {
   RM_GUI=1
-  local name=${RM_NAME:-$(rm_default_name)} error="" out rc
-  local -a r
-  while true; do
-    out=$(osascript -l JavaScript -e "$RM_JS_LIB" -e "$RM_JXA_PANEL" -- "$(rm_gui_context "$name" "$error" "${RENAME_MAC_SNAPSHOT:-}")" 2>/dev/null); rc=$?
-    [[ -n ${RENAME_MAC_SNAPSHOT:-} ]] && { print -r -- "$out"; return 0 }
-    if (( rc != 0 )); then
-      rm_gui_dialogs "$name"
-      rm_rename_to "$RM_NAME" "${RM_ACTION_LABEL:-rename}"
-      return
-    fi
-    r=("${(@ps:\t:)out}")
-    case $r[1] in
-      cancel) exit 0 ;;
-      undo)   rm_undo; return ;;
-      rename)
-        RM_NAME=$r[2]; RM_DRY=$r[3]; RM_CLASH=$r[4]; RM_LOG=$r[5]
-        local d=$(rm_derive "$RM_NAME")
-        if [[ -n ${d##*$'\t'} ]]; then name=$RM_NAME; error=${d##*$'\t'}; continue; fi
-        rm_rename_to "$RM_NAME" "${RM_ACTION_LABEL:-rename}"
-        return ;;
-    esac
-  done
+  local name=${RM_NAME:-$(rm_default_name)}
+  local reply_file rc
+  reply_file=$(mktemp -t rename-mac-result) || rm_die "Couldn't create a temporary result file."
+  {
+    osascript -l JavaScript -e "$RM_JS_LIB" -e "$RM_JXA_PANEL" -- \
+      "$(rm_gui_context "$name" "${RENAME_MAC_INSTALL_MESSAGE:-}" "${RENAME_MAC_SNAPSHOT:-}")" \
+      "$RM_SELF" "$reply_file" "$RM_LOG_FILE" "${RM_ACTION_LABEL:-rename}" "$RM_QUIET"
+    rc=$?
+  } always {
+    rm -f "$reply_file"
+  }
+  (( rc == 0 )) && return 0
+  [[ -n ${RENAME_MAC_SNAPSHOT:-} ]] && return $rc
+  rm_gui_dialogs "$name"
+  rm_rename_to "$RM_NAME" "${RM_ACTION_LABEL:-rename}"
 }
 
 # ---------------------------------------------------------------- other Macs over SSH
@@ -807,17 +902,20 @@ RM_APP="$HOME/Applications/Rename this Mac.app"
 rm_install() {
   local dir=${RENAME_MAC_BIN:-/usr/local/bin}
   [[ -d $dir && -w $dir ]] || dir=$HOME/.local/bin
-  mkdir -p "$dir" "$RM_HOME/completions" "$HOME/Applications"
+  mkdir -p "$dir" "$RM_HOME/completions" || rm_die "Couldn't create the command and completion directories."
   cp "$RM_SELF" "$dir/rename-mac" && chmod 755 "$dir/rename-mac" || rm_die "Couldn't copy rename-mac to $dir."
   rm_ok "Command: $dir/rename-mac"
 
-  print -r -- "$RM_COMPLETION" > "$RM_HOME/completions/_rename-mac"
+  print -r -- "$RM_COMPLETION" > "$RM_HOME/completions/_rename-mac" || rm_die "Couldn't install the shell completion."
   rm_ok "Tab completion: $RM_HOME/completions/_rename-mac"
 
   if (( ! RM_CLI_ONLY )); then
+    mkdir -p "${RM_APP:h}" || rm_die "Couldn't create the Applications directory."
     rm -rf "${RM_APP:?}"
     osacompile -o "$RM_APP" -e "try
     do shell script quoted form of \"$dir/rename-mac\" & \" --gui\"
+  on error errText number n
+    if n is not -128 and n is not 130 then display alert \"Couldn't open the rename preview\" message errText as warning
   end try" >/dev/null 2>&1 && rm_ok "App: $RM_APP (find it in Spotlight as \"Rename this Mac\")" \
       || rm_warn "Couldn't build the Rename this Mac app."
 
@@ -836,7 +934,7 @@ rm_install() {
       print
     fi
     if (( add )); then
-      print -rl -- "" "${block[@]}" >> "$HOME/.zshrc"
+      print -rl -- "" "${block[@]}" >> "$HOME/.zshrc" || rm_die "Couldn't update ~/.zshrc."
       rm_ok "Updated ~/.zshrc (open a new Terminal window to use it)."
     else
       rm_say "Skipped ~/.zshrc. You can run $dir/rename-mac directly."
@@ -952,6 +1050,11 @@ rm_parse_args() {
 }
 
 rm_main() {
+  if [[ ${1:-} == --window-action ]]; then
+    shift
+    rm_window_action "$@"
+    return $?
+  fi
   rm_parse_args "$@"
   if [[ -n $RM_HOST ]]; then
     rm_remote "$RM_HOST" "${RM_FORWARD[@]}"
