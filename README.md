@@ -3,7 +3,7 @@
 `rename-mac` sets all four of a Mac's names in one step, so Finder, AirDrop, Bonjour, Terminal, and Windows file sharing always agree.
 It comes as one zsh file with a Terminal command and a native macOS window.
 
-<img src="window-preview.png" alt="The Rename this Mac window, showing a name field and a live preview of all four names" width="420">
+<img src="window-preview.png" alt="The Rename this Mac window showing each current name on the left and an arrow pointing to its proposed name on the right" width="604">
 
 ## Installation
 
@@ -105,7 +105,7 @@ macOS keeps four separate names, and System Settings only updates two of them.
 
 ## The window
 
-- **Live preview:** all four names update as you type.
+- **Live preview:** each row shows the current name on the left and an arrow pointing to the new name. The new names update as you type.
 - **Warnings:** a name over 15 characters turns the Windows row orange and disables **Rename**.
 - **Presets:** the dropdown fills in a name from a preset or template.
 - **Dry run:** the checkbox turns **Rename** into **Preview**, so nothing changes.
@@ -151,7 +151,7 @@ studio.local,Studio
 - **Preview first:** every rename shows a before → after table and asks before changing anything.
 - **Clash check:** a 2-second network scan warns you if another device already uses the name.
     - Skip it with `--no-clash-check`.
-- **Verify:** all four names are read back after the change.
+- **Verify:** all four names are read back after the change. If the Windows sharing name still differs, `rename-mac` checks once a second for up to 10 seconds.
 - **Undo history:** every rename is saved in `~/.rename-mac/history.tsv`.
 - **Inventory log:** `--log` adds the date, serial, model, old name, and new name to a CSV.
     - The default file is `~/.rename-mac/inventory.csv`.
@@ -171,7 +171,7 @@ To add it to the menu bar, make a Shortcut with **Open App → Rename this Mac**
 ## Known limits
 
 - Some macOS versions block writing the Windows sharing name.
-    - When that happens, `rename-mac` says "3 of 4 names changed" and shows the manual fix.
+    - macOS can still update the name on its own. If the Windows name is the only mismatch after the wait and the write was blocked, `rename-mac` says "3 of 4 names changed" and shows the manual fix.
     - The manual fix is System Settings → Network → your connection → Details → WINS → NetBIOS Name.
 - The app isn't notarized, so macOS blocks the first launch unless you run the `xattr` command or click **Open Anyway**.
 - Shortcuts can't be created by a script, so pinning to the menu bar is a manual step.

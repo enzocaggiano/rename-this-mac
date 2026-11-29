@@ -75,6 +75,58 @@ check "history keeps 9 fields" "9" "${#f}"
 check "history old Bonjour"    "Mac-mini-2" "$f[3]"
 check "history unset HostName" "$RM_UNSET" "$f[4]"
 
+print "Rename preview"
+preview_context=$(
+  rm_read_current() { RM_CUR=('Lab "Mac"' Lab-Bonjour "$RM_UNSET" OLD-SMB) }
+  rm_gui_context 'New Mac' '' ''
+)
+check "window shows each current name in row order" 'Lab "Mac"|Lab-Bonjour.local|(not set)|OLD-SMB' \
+  "$(osascript -l JavaScript -e 'function run(argv) { return JSON.parse(argv[0]).currentNames.join("|"); }' -- "$preview_context")"
+check "unset Bonjour name has no suffix" "(not set)" "$(rm_display_name 2 "$RM_UNSET")"
+
+print "Windows sharing name verification"
+check_propagation() {
+  local label=$1 write_status=$2 update_after=$3 expected_exit=$4 expected_wait=$5
+  local action=${6:-rename} trace="$RM_HOME/wait.log"
+  : > "$trace"
+  (
+    RM_HISTORY="$RM_HOME/verify-history.tsv"
+    : > "$RM_HISTORY"
+    local -a current=("Old Mac" Old-Mac Old-Mac Old-Mac)
+    local pending elapsed=0
+    rm_read_current() { RM_CUR=("${current[@]}") }
+    rm_apply_root() {
+      current=("$1" "$2" "$3" "${current[4]}")
+      pending=$4
+      (( update_after == 0 )) && current[4]=$pending
+      return $write_status
+    }
+    sleep() {
+      (( elapsed += $1 ))
+      print -r -- "$elapsed" > "$trace"
+      (( elapsed > 10 )) && exit 99
+      (( elapsed == update_after )) && current[4]=$pending
+      return 0
+    }
+    if [[ $action == undo ]]; then
+      rm_history_add "Earlier Mac" Earlier-Mac Earlier-Mac "$RM_UNSET" "${current[@]}"
+      rm_main --undo --yes --quiet
+    else
+      rm_main --yes --quiet --no-clash-check "New Mac"
+    fi
+  ) > "$RM_HOME/verify-output" 2>&1
+  local rc=$? waited=$(<"$trace")
+  check "$label (exit code, seconds waited)" "$expected_exit $expected_wait" "$rc ${waited:-0}"
+}
+check_propagation "immediate match"                 0  0  0  0
+check_propagation "delayed match"                   0  4  0  4
+check_propagation "blocked write, last poll matches" 14 10 0 10
+check_propagation "write never becomes visible"     0  -1 3 10
+check_propagation "blocked write, persistent mismatch" 14 -1 14 10
+check_propagation "undo restores an unset name"     14  4  0  4 undo
+check "verified undo removes its history entry" "0" "$(awk 'END {print NR}' "$RM_HOME/verify-history.tsv")"
+check_propagation "cancelled write"                 130 -1 130 0
+
 rm -rf "$RENAME_MAC_HOME"
 print ""
 print "$pass passed, $fail failed"

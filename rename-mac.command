@@ -11,7 +11,7 @@
 emulate zsh
 setopt no_monitor no_nomatch
 
-RM_VERSION="1.0.0"
+RM_VERSION="1.0.1"
 RM_SELF=${0:A}
 RM_HOME=${RENAME_MAC_HOME:-$HOME/.rename-mac}
 RM_CONFIG=$RM_HOME/config
@@ -151,6 +151,22 @@ rm_get_netbios() { defaults read "$RM_SMB_PLIST" NetBIOSName 2>/dev/null || prin
 typeset -ga RM_CUR
 rm_read_current() { RM_CUR=("$(rm_get ComputerName)" "$(rm_get LocalHostName)" "$(rm_get HostName)" "$(rm_get_netbios)") }
 
+# Format a value for the Finder, Bonjour, Terminal, or Windows preview row.
+rm_display_name() {
+  if [[ $2 == "$RM_UNSET" ]]; then print -r -- "(not set)"
+  elif (( $1 == 2 )); then print -r -- "$2.local"
+  else print -r -- "$2"; fi
+}
+
+rm_print_preview() {
+  local -a labels=("Finder and AirDrop" "Bonjour address" "Terminal host" "Windows sharing")
+  local -a proposed=("$1" "$2" "$2" "$2")
+  local i
+  for i in 1 2 3 4; do
+    printf '  %-20s %-26s → %s\n' "${labels[i]}" "$(rm_display_name "$i" "${RM_CUR[i]}")" "$(rm_display_name "$i" "${proposed[i]}")"
+  done
+}
+
 # Runs as root. Arguments: ComputerName LocalHostName HostName NetBIOSName (__UNSET__ removes HostName or NetBIOSName).
 read -r -d '' RM_ROOT_SH <<'SH'
 c=$1; l=$2; h=$3; b=$4
@@ -216,9 +232,15 @@ AS
   fi
 }
 
-# Prints each name that doesn't match; returns 1 if any.
+# Returns 14 for a Windows-only mismatch, 1 for any other mismatch.
 rm_verify() {
   rm_read_current
+  # macOS can derive NetBIOSName from Bonjour several seconds after the write.
+  repeat 10; do
+    [[ ${RM_CUR[4]} == "$4" ]] && break
+    sleep 1
+    rm_read_current
+  done
   local -a want=("$@") labels=("Finder name" "Bonjour name" "Terminal name" "Windows name")
   local i bad=0 got exp
   for i in 1 2 3 4; do
@@ -226,6 +248,7 @@ rm_verify() {
     [[ $exp == "$RM_UNSET" && $i == 3 && $got == "${want[2]}" ]] && continue
     if [[ $got != "$exp" ]]; then
       rm_err "${labels[i]} is \"$got\" but should be \"$exp\"."
+      (( i == 4 && !bad )) && return 14
       bad=1
     fi
   done
@@ -322,14 +345,7 @@ rm_rename_to() {
   if (( ! RM_GUI )); then
     print -r -- ""
     print -r -- "${C_B}Before → after${C_X}"
-    local -a labels=("Finder and AirDrop" "Bonjour address" "Terminal host" "Windows sharing")
-    local i o n
-    for i in 1 2 3 4; do
-      o=${old[i]}; n=${new[i]}
-      [[ $o == "$RM_UNSET" ]] && o="(not set)"
-      (( i == 2 )) && { [[ $o != "(not set)" ]] && o="$o.local"; n="$n.local" }
-      printf '  %-20s %-26s → %s\n' "${labels[i]}" "$o" "$n"
-    done
+    rm_print_preview "$friendly" "$net"
     print -r -- ""
   fi
 
@@ -371,19 +387,22 @@ rm_rename_to() {
   rm_apply_root "${new[@]}"
   local arc=$?
   case $arc in
-    0)   ;;
+    0|14) ;;
     130) rm_die "Rename cancelled at the password prompt. Nothing changed." 130 ;;
-    14)  new[4]=$old[4]
-         rm_history_add "${old[@]}" "${new[@]}"
-         local wmsg="Finder, Bonjour, and Terminal now use $net, but macOS blocked the Windows sharing name (still ${old[4]}). Set it in System Settings > Network > your connection > Details > WINS > NetBIOS Name: $net"
-         (( RM_GUI )) && rm_gui_alert "3 of 4 names changed" "$wmsg"
-         rm_warn "$wmsg"
-         (( RM_REPORT )) && rm_report partial "$old[1]" "$friendly"
-         exit 14 ;;
     *)   rm_die "The rename stopped with error $arc before finishing. Run rename-mac --show to see which names changed." $arc ;;
   esac
 
-  if ! rm_verify "${new[@]}"; then
+  rm_verify "${new[@]}"
+  local verify_status=$?
+  if (( arc == 14 && verify_status == 14 )); then
+    new[4]=${RM_CUR[4]}
+    rm_history_add "${old[@]}" "${new[@]}"
+    local wmsg="Finder, Bonjour, and Terminal now use $net, but macOS blocked the Windows sharing name (currently ${new[4]}). Set it in System Settings > Network > your connection > Details > WINS > NetBIOS Name: $net"
+    (( RM_GUI )) && rm_gui_alert "3 of 4 names changed" "$wmsg"
+    rm_warn "$wmsg"
+    (( RM_REPORT )) && rm_report partial "$old[1]" "$friendly"
+    exit 14
+  elif (( verify_status != 0 )); then
     rm_history_add "${old[@]}" "${new[@]}"
     (( RM_REPORT )) && rm_report failed "$old[1]" "$friendly"
     rm_die "Some names didn't change. Run rename-mac --show to see them, or rename-mac --undo to go back." 3
@@ -421,7 +440,9 @@ rm_undo() {
     print
   fi
   [[ $old[1] == "$RM_UNSET" ]] && old[1]=$old[2]
-  rm_apply_root "${old[@]}" || rm_die "The undo was cancelled or didn't get admin rights."
+  rm_apply_root "${old[@]}"
+  local arc=$?
+  (( arc == 0 || arc == 14 )) || rm_die "The undo was cancelled or didn't get admin rights."
   rm_verify "${old[@]}" || rm_die "Some names didn't go back. Run rename-mac --show to see them." 3
   local tmp=$(mktemp "$RM_HOME/history.XXXXXX")
   sed '$d' "$RM_HISTORY" > "$tmp" && mv "$tmp" "$RM_HISTORY"
@@ -484,7 +505,7 @@ function run(argv) {
   item.setSubmenu(edit);
   app.setMainMenu(menu);
 
-  var W = 440, H = ctx.error ? 316 : 274, ui = {};
+  var W = 572, H = ctx.error ? 338 : 296, ui = {};
   var view = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, W, H));
   function top(y, h) { return H - y - h; }
   function label(text, x, y, w, h, opts) {
@@ -512,13 +533,13 @@ function run(argv) {
   var ctl = $.RMController.alloc.init;
 
   label('Preset', 0, 4, 52, 20, { muted: true });
-  ui.preset = $.NSPopUpButton.alloc.initWithFramePullsDown($.NSMakeRect(52, top(0, 26), 290, 26), false);
+  ui.preset = $.NSPopUpButton.alloc.initWithFramePullsDown($.NSMakeRect(52, top(0, 26), W - 150, 26), false);
   ctx.presets.forEach(function (p) { ui.preset.addItemWithTitle(p.label); });
   ctx.presets.forEach(function (p, i) { if (ctx.preset && p.id === ctx.preset) ui.preset.selectItemAtIndex(i); });
   ui.preset.setTarget(ctl); ui.preset.setAction('presetChanged:');
   view.addSubview(ui.preset);
   var rnd = $.NSButton.buttonWithTitleTargetAction('Random', ctl, 'randomName:');
-  rnd.setFrame($.NSMakeRect(350, top(0, 26), 90, 26));
+  rnd.setFrame($.NSMakeRect(W - 90, top(0, 26), 90, 26));
   view.addSubview(rnd);
 
   ui.name = $.NSTextField.alloc.initWithFrame($.NSMakeRect(0, top(36, 26), W, 26));
@@ -528,13 +549,19 @@ function run(argv) {
   view.addSubview(ui.name);
 
   var rows = [['Finder / AirDrop', 'friendly'], ['Bonjour (.local)', 'bonjour'], ['Terminal host', 'host'], ['Windows (SMB)', 'smb']];
+  var currentX = 124, arrowX = 326, newX = 350, valueWidth = 195;
+  label('Current name', currentX, 74, valueWidth, 16, { small: true, muted: true });
+  label('New name', newX, 74, valueWidth, 16, { small: true, muted: true });
   ui.rows = rows.map(function (r, i) {
-    var y = 74 + i * 24;
+    var y = 96 + i * 24;
     label(r[0], 0, y, 120, 18, { muted: true });
-    return { key: r[1], val: label('', 124, y, 290, 18, { mono: true }), st: label('', 420, y, 20, 18) };
+    var current = ctx.currentNames[i];
+    label(current, currentX, y, valueWidth, 18, { mono: true }).setToolTip(current);
+    label('→', arrowX, y, 20, 18, { muted: true });
+    return { key: r[1], val: label('', newX, y, valueWidth, 18, { mono: true }), st: label('', W - 20, y, 20, 18) };
   });
 
-  ui.msg = label('', 0, 172, W, 44, { wrap: true, small: true });
+  ui.msg = label('', 0, 194, W, 44, { wrap: true, small: true });
 
   function check(title, x, y, w, on, action) {
     var b = $.NSButton.checkboxWithTitleTargetAction(title, action ? ctl : null, action || null);
@@ -543,12 +570,12 @@ function run(argv) {
     view.addSubview(b);
     return b;
   }
-  ui.clash = check('Check network for clashes', 0, 222, 200, ctx.clash, null);
-  ui.dry = check('Dry run', 204, 222, 80, ctx.dry, 'dryChanged:');
-  ui.log = check('Add to inventory log', 288, 222, 152, ctx.log, null);
+  ui.clash = check('Check network for clashes', 0, 244, 200, ctx.clash, null);
+  ui.dry = check('Dry run', 204, 244, 80, ctx.dry, 'dryChanged:');
+  ui.log = check('Add to inventory log', 288, 244, 152, ctx.log, null);
 
-  label('Now: ' + ctx.current + '   ·   ' + ctx.model + (ctx.serial4 ? ', serial ending ' + ctx.serial4 : ''), 0, 254, W, 16, { small: true, muted: true });
-  ui.err = label(ctx.error || '', 0, 276, W, 34, { wrap: true, small: true });
+  label(ctx.model + (ctx.serial4 ? ', serial ending ' + ctx.serial4 : ''), 0, 276, W, 16, { small: true, muted: true });
+  ui.err = label(ctx.error || '', 0, 298, W, 34, { wrap: true, small: true });
   ui.err.setTextColor($.NSColor.systemRedColor);
 
   var alert = $.NSAlert.alloc.init;
@@ -579,6 +606,7 @@ function run(argv) {
     var vals = { friendly: d.friendly || '—', bonjour: d.net ? d.net + '.local' : '—', host: d.net || '—', smb: d.net || '—' };
     ui.rows.forEach(function (r) {
       r.val.setStringValue(vals[r.key]);
+      r.val.setToolTip(vals[r.key]);
       var bad = !d.net || (r.key === 'smb' && d.net.length > 15);
       r.st.setStringValue(bad ? '⚠' : '✓');
       r.st.setTextColor(bad ? $.NSColor.systemOrangeColor : $.NSColor.systemGreenColor);
@@ -614,7 +642,11 @@ JS
 rm_gui_context() {
   local name=$1 error=$2 snapshot=$3
   rm_load_facts; rm_read_current
-  local cur=$RM_CUR[1]; [[ $cur == "$RM_UNSET" ]] && cur="(not set)"
+  local -a current_names=()
+  local i
+  for i in 1 2 3 4; do
+    current_names+=("$(rm_json_str "$(rm_display_name "$i" "${RM_CUR[i]}")")")
+  done
   local presets="[{\"id\":\"\",\"label\":\"Custom\",\"template\":\"\"}" p tpl lbl
   for p in ${(f)"$(rm_preset_names)"}; do
     tpl=$(rm_preset_template "$p")
@@ -626,7 +658,7 @@ rm_gui_context() {
     presets+=",{\"id\":$(rm_json_str "$p"),\"label\":$(rm_json_str "$lbl"),\"template\":$(rm_json_str "$tpl")}"
   done
   presets+="]"
-  print -rn -- "{\"name\":$(rm_json_str "$name"),\"current\":$(rm_json_str "$cur"),\"currentNet\":$(rm_json_str "$RM_CUR[2]"),\"model\":$(rm_json_str "$RM_F_MODEL"),\"serial4\":$(rm_json_str "${RM_F_SERIAL[-4,-1]}"),\"facts\":$(rm_facts_json),\"presets\":$presets,\"preset\":$(rm_json_str "$RM_PRESET"),\"dry\":$RM_DRY,\"clash\":$RM_CLASH,\"log\":$(( RM_LOG || 1 )),\"error\":$(rm_json_str "$error"),\"snapshot\":$(rm_json_str "$snapshot")}"
+  print -rn -- "{\"name\":$(rm_json_str "$name"),\"currentNames\":[${(j:,:)current_names}],\"currentNet\":$(rm_json_str "$RM_CUR[2]"),\"model\":$(rm_json_str "$RM_F_MODEL"),\"serial4\":$(rm_json_str "${RM_F_SERIAL[-4,-1]}"),\"facts\":$(rm_facts_json),\"presets\":$presets,\"preset\":$(rm_json_str "$RM_PRESET"),\"dry\":$RM_DRY,\"clash\":$RM_CLASH,\"log\":$(( RM_LOG || 1 )),\"error\":$(rm_json_str "$error"),\"snapshot\":$(rm_json_str "$snapshot")}"
 }
 
 # Option A fallback: plain dialogs, used only if the panel can't open.
@@ -637,7 +669,8 @@ rm_gui_dialogs() {
     d=$(rm_derive "$name"); problem=${d##*$'\t'}
     if [[ -n $problem ]]; then rm_gui_alert "Choose a shorter name" "$problem"; continue; fi
     local f=${d%%$'\t'*} n=${${d#*$'\t'}%%$'\t'*}
-    osascript -e 'on run argv' -e 'display dialog ("Finder: " & item 1 of argv & return & "Bonjour: " & item 2 of argv & ".local" & return & "Terminal: " & item 2 of argv & return & "Windows: " & item 2 of argv) with title "Apply these names?" buttons {"Back", "Rename"} default button 2' -e 'end run' -- "$f" "$n" >/dev/null 2>&1 && break
+    rm_read_current
+    osascript -e 'on run argv' -e 'display dialog (item 1 of argv) with title "Apply these names?" buttons {"Back", "Rename"} default button 2' -e 'end run' -- "$(rm_print_preview "$f" "$n")" >/dev/null 2>&1 && break
   done
   RM_NAME=$name
 }
