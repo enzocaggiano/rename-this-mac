@@ -11,7 +11,7 @@
 emulate zsh
 setopt no_monitor no_nomatch
 
-RM_VERSION="1.0.0"
+RM_VERSION="1.0.1"
 RM_SELF=${0:A}
 RM_HOME=${RENAME_MAC_HOME:-$HOME/.rename-mac}
 RM_CONFIG=$RM_HOME/config
